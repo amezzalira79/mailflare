@@ -1,0 +1,30 @@
+# For Coolify (Docker Compose build pack), behind its Traefik proxy. Nothing is built locally and no port
+# is published: Coolify routes your domain to port 3000 and terminates HTTPS. Mail arrives through the
+# Cloudflare Email Routing relay Worker (deploy/cloudflare-email-relay), so the SMTP listener is off.
+#   Coolify: New resource -> Docker Compose -> paste this file -> set the variables below
+#   (every ${...:?} is required) -> give the "mailflare" service the domain https://mail.example.com:3000
+# Guide (Portuguese): docs/deploy-coolify.md
+services:
+  mailflare:
+    image: ghcr.io/amezzalira79/mailflare:${MAILFLARE_IMAGE_TAG:?use a tag such as sha-abc1234, or latest}
+    restart: unless-stopped
+    # SHUTDOWN_TIMEOUT_SECONDS (default 8) is how long a stop waits for running work; Docker kills the
+    # container after this grace period, so keep it a few seconds above that value.
+    stop_grace_period: 15s
+    # Suggested ceiling: idle use is about 200 MiB and a 20 MiB message peaks near 400 MiB.
+    mem_limit: 1g
+    expose:
+      - "3000"
+    environment:
+      APP_URL: ${APP_URL:?public URL, e.g. https://mail.example.com}
+      TRUST_PROXY: "1"
+      SMTP_INBOUND_PORT: "0"
+      INBOUND_WEBHOOK_SECRET: ${INBOUND_WEBHOOK_SECRET:?long random string, the same value as the relay Worker}
+      INBOUND_REQUIRE_SIGNED_HEADERS: "1"
+      RESEND_API_KEY: ${RESEND_API_KEY:?Resend API key}
+      SHUTDOWN_TIMEOUT_SECONDS: ${SHUTDOWN_TIMEOUT_SECONDS:-8}
+    volumes:
+      - mailflare-data:/data
+
+volumes:
+  mailflare-data:
