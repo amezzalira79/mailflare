@@ -1,26 +1,19 @@
 import { createServer } from "node:http";
-import { join, resolve } from "node:path";
 import { parse } from "node:url";
 import next from "next";
 import { WebSocketServer } from "ws";
 import { getSessionFromToken, getUserFromSession } from "@/lib/auth/session";
 import { getSessionTokenFromRequest } from "@/lib/realtime/utils";
-import { processInboundMessage } from "@/lib/email/inbound";
-import { processAgentDraftJob } from "@/lib/agent/jobs/utils";
-import { processOutboundQueue, type OutboundQueueMessage } from "@/lib/email/send";
-import { processWebhookRetry, type WebhookRetryMessage } from "@/lib/email/webhooks";
-import { processImportJob } from "@/lib/import/jobs";
 import { handleDavRequest, isDavPath } from "@/lib/dav/handler";
 import { guardMtaStsHost, hostnameOf, isMtaStsHost } from "@/lib/deliverability/mta-sts";
-import { applyPendingMigrations } from "@/lib/migrations/service";
-import { isImportJobMessage, isInboundQueueMessage, isWebhookRetryMessage } from "../worker-utils";
+import { bootRuntime } from "./runtime/boot";
 import { createNodeRuntime } from "./runtime/env";
 import { resolveMaxHeaderSize } from "./runtime/http-options";
 import { isRealtimeOriginAllowed } from "./runtime/realtime-origin";
 import { serveFetch } from "./runtime/fetch-adapter";
 import { installPublicFetch } from "./runtime/public-fetch";
-import { applyMigrations } from "./runtime/migrate";
 import { startScheduler } from "./runtime/scheduler";
+import { createShutdownHandler } from "./runtime/shutdown";
 import { startSmtpListener } from "./runtime/smtp";
 
 /**
@@ -37,22 +30,7 @@ async function main() {
 	const { env } = runtime;
 	globalThis.__mailflareNodeEnv = env;
 
-	const migrated = runtime.database
-		? await applyMigrations(runtime.database, resolve(process.env.MIGRATIONS_DIR ?? join(process.cwd(), "drizzle", "migrations")))
-		: (await applyPendingMigrations(env.DB)).applied;
-	if (migrated.length) console.log(`Applied ${migrated.length} migration(s): ${migrated.join(", ")}`);
-
-	runtime.inboundQueue.setConsumer(async (body) => {
-		if (isInboundQueueMessage(body)) await processInboundMessage(env, body);
-	});
-	runtime.outboundQueue.setConsumer(async (body) => {
-		if (isWebhookRetryMessage(body)) await processWebhookRetry(env, body as WebhookRetryMessage);
-		else if (isImportJobMessage(body)) await processImportJob(env, body);
-		else await processOutboundQueue(env, body as OutboundQueueMessage);
-	});
-	runtime.agentQueue.setConsumer(async (body) => {
-		if (typeof body === "object" && body !== null && (body as { kind?: unknown }).kind === "agent.draft" && typeof (body as { jobId?: unknown }).jobId === "string") await processAgentDraftJob(env, (body as { jobId: string }).jobId);
-	});
+	await bootRuntime(runtime);
 
 	const app = next({ dev, dir: process.cwd(), hostname: host, port });
 	const handle = app.getRequestHandler();
@@ -144,16 +122,9 @@ async function main() {
 	}
 	const stopScheduler = startScheduler(env);
 
-	const shutdown = () => {
-		stopScheduler();
-		runtime.inboundQueue.stop();
-		runtime.outboundQueue.stop();
-		runtime.agentQueue.stop();
-		server.close(() => process.exit(0));
-		setTimeout(() => process.exit(0), 5000).unref();
-	};
-	process.on("SIGTERM", shutdown);
-	process.on("SIGINT", shutdown);
+	const shutdown = createShutdownHandler({ server, runtime, stopScheduler });
+	process.on("SIGTERM", () => shutdown("SIGTERM"));
+	process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
 main().catch((error) => {
