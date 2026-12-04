@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
@@ -213,12 +213,30 @@ test("corrupt or unusable leftovers are logged, never stop the boot and never bl
 	const good = mail("valid leftover");
 	await bucket.put(`inbound/${createHash("sha256").update(good).digest("hex")}.eml`, good, { customMetadata: { from: "sender@elsewhere.example", to: "kevin@example.com" } });
 
-	const child = await startChild();
-	await waitFor(() => subjects().includes("valid leftover"), "the valid leftover to be stored");
-	await waitFor(() => /RECOVERY_DONE/.test(child.output), "recovery to finish");
-	for (const name of ["zz-garbage.eml", "zz-empty.eml", "zz-no-recipient.eml"]) {
-		assert.match(child.output, new RegExp(`\\[inbound-recovery\\][^\\n]*${name.replace(".", "\\.")}`), `a log line for ${name}\n${child.output}`);
+	// Each start is one attempt: the unusable files are retried, then moved to quarantine, never deleted.
+	const outputs = [];
+	for (let start = 1; start <= 3; start += 1) {
+		const child = await startChild();
+		await waitFor(() => /RECOVERY_DONE/.test(child.output), "recovery to finish");
+		if (start === 1) await waitFor(() => subjects().includes("valid leftover"), "the valid leftover to be stored");
+		outputs.push(child.output);
+		await stop(child);
 	}
+	for (const name of ["zz-garbage.eml", "zz-empty.eml", "zz-no-recipient.eml"]) {
+		for (const [index, output] of outputs.entries()) {
+			assert.match(output, new RegExp(`\\[inbound-recovery\\][^\\n]*${name.replace(".", "\\.")}`), `a log line for ${name} on start ${index + 1}\n${output}`);
+		}
+		assert.match(outputs[2], new RegExp(`moved to inbound-failed/${name.replace(".", "\\.")}`));
+		assert.ok(existsSync(join(dataDir, "blobs", "inbound-failed", name)) || name === "zz-empty.eml", `${name} is in quarantine`);
+		assert.ok(existsSync(join(dataDir, "blobs", "inbound-failed", `${name}.json`)), `${name} has a description`);
+		assert.equal(existsSync(join(inbound, name)), false, `${name} left inbound/`);
+	}
+	const info = JSON.parse(readFileSync(join(dataDir, "blobs", "inbound-failed", "zz-no-recipient.eml.json"), "utf8"));
+	assert.equal(info.key, "inbound/zz-no-recipient.eml");
+	assert.equal(info.attempts, 3);
+	assert.match(info.lastError, /recipient/);
+	assert.ok(Date.parse(info.failedAt) > 0);
+	assert.deepEqual(subjects(), ["valid leftover"]);
 });
 
 test("the daily sweep leaves unparsed mail alone until a restart has tried it, then removes what stays unusable", async (t) => {
@@ -236,8 +254,12 @@ test("the daily sweep leaves unparsed mail alone until a restart has tried it, t
 	await put("inbound/never-tried.eml");
 	await put("inbound/tried.eml");
 	await bucket.put("inbound-recovery/tried.eml.json", JSON.stringify({ attempts: 1, firstAttemptAt: 1, lastAttemptAt: 1 }));
+	await put("inbound-failed/quarantined.eml");
+	await bucket.put("inbound-failed/quarantined.eml.json", "{}");
 	const removed = await sweepOrphanedRawMail(runtime.env);
 	assert.equal(removed, 1);
+	assert.ok(await bucket.head("inbound-failed/quarantined.eml"), "quarantine is never swept");
+	assert.ok(await bucket.head("inbound-failed/quarantined.eml.json"));
 	assert.ok(await bucket.head("inbound/never-tried.eml"), "mail no restart has looked at is kept");
 	assert.equal(await bucket.head("inbound/tried.eml"), null);
 	assert.equal(await bucket.head("inbound-recovery/tried.eml.json"), null);

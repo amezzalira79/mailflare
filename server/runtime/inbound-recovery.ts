@@ -14,7 +14,7 @@ const PAGE = 100;
 const LOOKUP_BATCH = 50;
 export const RECOVERY_CONCURRENCY = 4;
 
-export type RecoverySummary = { scanned: number; alreadyStored: number; recovered: number; failed: number; discarded: number };
+export type RecoverySummary = { scanned: number; alreadyStored: number; recovered: number; failed: number; quarantined: number };
 
 type Log = Pick<Console, "log" | "warn" | "error">;
 
@@ -25,12 +25,12 @@ type Log = Pick<Console, "log" | "warn" | "error">;
  *
  * It is idempotent: processInboundMessage skips a raw key a message already points to, and a recovered file
  * is not looked at again because it is stored or deleted. A file that fails is retried on the next starts,
- * and deleted after RECOVERY_MAX_ATTEMPTS failed attempts, each of which is logged with its key. A file that
+ * and moved to `inbound-failed/` (with a .json beside it) after RECOVERY_MAX_ATTEMPTS failed attempts, each of which is logged with its key. Nothing is deleted. A file that
  * cannot be read, or has no envelope recipient, takes the same path and never stops the others or the boot.
  */
 export async function recoverInboundMail(env: CloudflareEnv, options: { concurrency?: number; log?: Log } = {}): Promise<RecoverySummary> {
 	const log = options.log ?? console;
-	const summary: RecoverySummary = { scanned: 0, alreadyStored: 0, recovered: 0, failed: 0, discarded: 0 };
+	const summary: RecoverySummary = { scanned: 0, alreadyStored: 0, recovered: 0, failed: 0, quarantined: 0 };
 	const db = getDb(env);
 	const keys: string[] = [];
 	let cursor: string | undefined;
@@ -62,11 +62,23 @@ export async function recoverInboundMail(env: CloudflareEnv, options: { concurre
 		}
 	});
 	await Promise.all(workers);
-	log.log(`[inbound-recovery] done: ${summary.recovered} recovered, ${summary.failed} failed (will retry), ${summary.discarded} discarded`);
+	log.log(`[inbound-recovery] done: ${summary.recovered} recovered, ${summary.failed} failed (will retry), ${summary.quarantined} moved to quarantine`);
 	return summary;
 }
 
-async function recoverOne(env: CloudflareEnv, key: string, log: Log): Promise<"recovered" | "failed" | "discarded"> {
+const QUARANTINE_PREFIX = "inbound-failed/";
+const quarantineKey = (key: string) => `${QUARANTINE_PREFIX}${key.replace(/^inbound\//, "")}`;
+
+/** Copies the raw file and a description next to it, and only then removes the original. */
+async function quarantine(bucket: R2Bucket, key: string, info: { attempts: number; lastError: string; at: string }): Promise<void> {
+	const source = await bucket.get(key);
+	const target = quarantineKey(key);
+	if (source) await bucket.put(target, await source.arrayBuffer(), { httpMetadata: { contentType: "message/rfc822" }, customMetadata: source.customMetadata });
+	await bucket.put(`${target}.json`, JSON.stringify({ key, attempts: info.attempts, lastError: info.lastError, failedAt: info.at }, null, 2), { httpMetadata: { contentType: "application/json" } });
+	if (source) await bucket.delete(key);
+}
+
+async function recoverOne(env: CloudflareEnv, key: string, log: Log): Promise<"recovered" | "failed" | "quarantined"> {
 	const bucket = env.BUCKET;
 	const previous = await readRecoveryState(bucket, key).catch(() => null);
 	const attempts = (previous?.attempts ?? 0) + 1;
@@ -97,10 +109,16 @@ async function recoverOne(env: CloudflareEnv, key: string, log: Log): Promise<"r
 		const reason = error instanceof Error ? error.message : String(error);
 		await writeRecoveryState(bucket, key, { attempts, firstAttemptAt: previous?.firstAttemptAt ?? now, lastAttemptAt: Date.now(), lastError: reason.slice(0, 300) }).catch(() => undefined);
 		if (attempts >= RECOVERY_MAX_ATTEMPTS) {
-			await bucket.delete(key).catch(() => undefined);
-			await clearRecoveryState(bucket, key).catch(() => undefined);
-			log.error(`[inbound-recovery] ${key}: giving up after ${attempts} failed attempts, the raw file was deleted (${reason})`);
-			return "discarded";
+			try {
+				await quarantine(bucket, key, { attempts, lastError: reason.slice(0, 300), at: new Date().toISOString() });
+				await clearRecoveryState(bucket, key).catch(() => undefined);
+				log.error(`[inbound-recovery] ${key}: giving up after ${attempts} failed attempts, moved to ${quarantineKey(key)} (${reason})`);
+				return "quarantined";
+			} catch (moveError) {
+				// Never delete what could not be copied: it stays in inbound/ and the next start tries again.
+				log.error(`[inbound-recovery] ${key}: could not move it to quarantine, kept in place (${moveError instanceof Error ? moveError.message : String(moveError)})`);
+				return "failed";
+			}
 		}
 		log.warn(`[inbound-recovery] ${key}: attempt ${attempts} of ${RECOVERY_MAX_ATTEMPTS} failed, kept for the next start (${reason})`);
 		return "failed";

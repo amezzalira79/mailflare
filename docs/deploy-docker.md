@@ -146,9 +146,30 @@ Migrations run at startup. If one fails, the container exits; see the logs. To r
 | --- | --- |
 | Backups | Daily at 02:00 UTC and from the Backups page, into `/data/blobs/backups`. Back up the whole volume for a full copy. |
 | Logs | `docker compose logs -f mailflare` |
-| Restarts | Incoming mail is kept on disk before the relay or SMTP sender gets its acknowledgement. On every start the server parses again each raw file in `inbound/` that no stored message refers to, four at a time, and the log lines start with `[inbound-recovery]`. It is safe to restart twice: nothing is duplicated. A file that fails is retried on the next starts and deleted after three failed attempts (the log says which). The nightly cleanup does not delete unparsed mail until a start has tried it. |
+| Restarts | Incoming mail is kept on disk before the relay or SMTP sender gets its acknowledgement. On every start the server parses again each raw file in `inbound/` that no stored message refers to, four at a time, and the log lines start with `[inbound-recovery]`. It is safe to restart twice: nothing is duplicated. A file that fails is retried on the next starts and, after three failed attempts, moved to `inbound-failed/` with a `.json` beside it (see [Quarantined mail](#quarantined-mail)); nothing is deleted. The nightly cleanup does not delete unparsed mail until a start has tried it. |
 | Shutdown | On `SIGTERM` or `SIGINT` (`docker stop`, a Coolify redeploy) the server stops taking new requests and SMTP connections, waits for requests being served and for queued jobs, up to `SHUTDOWN_TIMEOUT_SECONDS`, then exits. A second signal exits at once. Docker kills the container after 10 seconds unless you raise `stop_grace_period`, so set it a few seconds above the timeout if you raise that. |
 | Queues | **Jobs live in memory.** A kill or a crash (power loss, out of memory) loses what was queued, but incoming mail is recovered from disk as above. Still lost on every restart: scheduled and undo-send mail, webhook retries waiting for their backoff, and the spam verdicts and sender IP that came with a recovered message (it is scored without them). |
+
+### Quarantined mail
+
+Mail that could not be parsed after three starts is moved from `/data/blobs/inbound/` to `/data/blobs/inbound-failed/`, and the log says so with a `[inbound-recovery]` line. Next to each `<name>.eml` is `<name>.eml.json` with the original key, the number of attempts, the last error and the date. The cleanup never deletes this folder.
+
+```bash
+docker compose exec mailflare ls /data/blobs/inbound-failed
+docker compose exec mailflare cat /data/blobs/inbound-failed/<name>.eml.json
+docker compose logs mailflare | grep inbound-recovery
+```
+
+To parse a file again after fixing the cause (for example a missing mailbox or a migration), move it back and restart. The envelope sender and recipient live in the object's metadata sidecar (`<name>.eml.meta.json`, `customMetadata`), so move both:
+
+```bash
+cd /data/blobs
+mv inbound-failed/<name>.eml inbound/<name>.eml
+mv inbound-failed/<name>.eml.meta.json inbound/<name>.eml.meta.json
+rm inbound-failed/<name>.eml.json
+```
+
+Run those inside the container (`docker compose exec mailflare sh`). Delete a file only when you are sure it is not wanted.
 
 ## Configuration reference
 

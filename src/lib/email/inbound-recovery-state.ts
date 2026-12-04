@@ -5,7 +5,7 @@
  * a recovery pass has looked at it.
  */
 export const RECOVERY_STATE_PREFIX = "inbound-recovery/";
-/** Starts that may try (and fail) to parse one raw file before it is given up on and deleted. */
+/** Starts that may try (and fail) to parse one raw file before it is given up on and moved to quarantine. */
 export const RECOVERY_MAX_ATTEMPTS = 3;
 
 export type RecoveryState = { attempts: number; firstAttemptAt: number; lastAttemptAt: number; lastError?: string };
