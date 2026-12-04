@@ -191,3 +191,24 @@ test("styled signatures are deterministic and editor copies are inert but export
 	assert.match(prepareEmailHtml(preview, { forOutgoing: true }).html, /\.signature\{color:red;background:url\(https:\/\/remote.example\/bg\)/);
 	assert.equal(sanitizeEditorHtml(prepareEmailHtml(preview, { forOutgoing: true }).html), preview);
 });
+
+test("known script-execution vectors are removed from reader and editor HTML", () => {
+	const vectors = [
+		'<svg onload="alert(1)"><circle/></svg>',
+		'<math><mtext><table><mglyph><style><img src=x onerror=alert(1)>',
+		'<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">x</a>',
+		'<iframe src="javascript:alert(1)"></iframe>',
+		'<form action="javascript:alert(1)"><button formaction="javascript:alert(1)">go</button></form>',
+		'<object data="javascript:alert(1)"></object><embed src="javascript:alert(1)">',
+		'<div style="background:url(javascript:alert(1))">x</div>',
+		'<img src=x onerror=alert(1)//>',
+		'<noscript><p title="</noscript><img src=x onerror=alert(1)>">',
+	];
+	for (const vector of vectors) {
+		const reader = prepareEmailHtml(`<html><body>${vector}</body></html>`, { reader: true }).html;
+		const editor = sanitizeEditorHtml(vector);
+		for (const html of [reader, editor]) {
+			assert.doesNotMatch(html, /onerror\s*=|onload\s*=|<script|<iframe|<object|<embed|javascript:|data:text\/html|formaction/i, vector);
+		}
+	}
+});
