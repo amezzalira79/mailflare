@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
@@ -25,6 +25,8 @@ await build({
 		bucket: join(root, "server/runtime/file-bucket.ts"),
 		database: join(root, "server/runtime/sqlite-database.ts"),
 		migrate: join(root, "server/runtime/migrate.ts"),
+		sweeper: join(root, "src/lib/email/raw-sweeper.ts"),
+		runtimeEnv: join(root, "server/runtime/env.ts"),
 	},
 	outdir: outDir,
 	outExtension: { ".js": ".mjs" },
@@ -43,6 +45,8 @@ const load = (name) => import(pathToFileURL(join(outDir, `${name}.mjs`)).href);
 const { FileBucket } = await load("bucket");
 const { SqliteDatabase } = await load("database");
 const { applyMigrations } = await load("migrate");
+const { sweepOrphanedRawMail } = await load("sweeper");
+const { createNodeRuntime } = await load("runtimeEnv");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -215,4 +219,26 @@ test("corrupt or unusable leftovers are logged, never stop the boot and never bl
 	for (const name of ["zz-garbage.eml", "zz-empty.eml", "zz-no-recipient.eml"]) {
 		assert.match(child.output, new RegExp(`\\[inbound-recovery\\][^\\n]*${name.replace(".", "\\.")}`), `a log line for ${name}\n${child.output}`);
 	}
+});
+
+test("the daily sweep leaves unparsed mail alone until a restart has tried it, then removes what stays unusable", async (t) => {
+	const { dataDir, bucket } = await createFixture(t);
+	const previous = process.env.DATA_DIR;
+	process.env.DATA_DIR = dataDir;
+	t.after(() => { process.env.DATA_DIR = previous; });
+	const runtime = createNodeRuntime();
+	const old = new Date(Date.now() - 3 * 24 * 3600 * 1000);
+	const put = async (key) => {
+		await bucket.put(key, mail(key), { customMetadata: { from: "a@b.example", to: "kevin@example.com" } });
+		const sidecar = join(dataDir, "blobs", `${key}.meta.json`);
+		writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(readFileSync(sidecar, "utf8")), uploaded: old.toISOString() }));
+	};
+	await put("inbound/never-tried.eml");
+	await put("inbound/tried.eml");
+	await bucket.put("inbound-recovery/tried.eml.json", JSON.stringify({ attempts: 1, firstAttemptAt: 1, lastAttemptAt: 1 }));
+	const removed = await sweepOrphanedRawMail(runtime.env);
+	assert.equal(removed, 1);
+	assert.ok(await bucket.head("inbound/never-tried.eml"), "mail no restart has looked at is kept");
+	assert.equal(await bucket.head("inbound/tried.eml"), null);
+	assert.equal(await bucket.head("inbound-recovery/tried.eml.json"), null);
 });

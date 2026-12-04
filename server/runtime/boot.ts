@@ -6,6 +6,7 @@ import { processWebhookRetry, type WebhookRetryMessage } from "@/lib/email/webho
 import { processImportJob } from "@/lib/import/jobs";
 import { applyPendingMigrations } from "@/lib/migrations/service";
 import { isImportJobMessage, isInboundQueueMessage, isWebhookRetryMessage } from "../../worker-utils";
+import { recoverInboundMail } from "./inbound-recovery";
 import { applyMigrations } from "./migrate";
 import type { NodeRuntime } from "./types";
 
@@ -33,5 +34,10 @@ export async function bootRuntime(runtime: NodeRuntime): Promise<{ migrated: str
 		if (typeof body === "object" && body !== null && (body as { kind?: unknown }).kind === "agent.draft" && typeof (body as { jobId?: unknown }).jobId === "string") await processAgentDraftJob(env, (body as { jobId: string }).jobId);
 	});
 
-	return { migrated, recovery: Promise.resolve() };
+	// Not awaited: a slow or broken file must never hold the server back from listening.
+	const recovery = recoverInboundMail(env).catch((error) => {
+		console.error("[inbound-recovery] aborted", error);
+		return null;
+	});
+	return { migrated, recovery };
 }
