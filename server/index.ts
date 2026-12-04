@@ -111,18 +111,18 @@ async function main() {
 	});
 
 	const smtpPort = Number(process.env.SMTP_INBOUND_PORT ?? 25);
-	if (smtpPort > 0) {
-		startSmtpListener(env, runtime.mailer, {
+	const smtpServer = smtpPort > 0
+		? startSmtpListener(env, runtime.mailer, {
 			port: smtpPort,
 			host: process.env.SMTP_INBOUND_HOST,
 			maxSize: Number(process.env.SMTP_MAX_SIZE ?? 36 * 1024 * 1024),
 			hostname: process.env.MAIL_HOSTNAME,
 			tls: process.env.SMTP_TLS_KEY && process.env.SMTP_TLS_CERT ? { keyPath: process.env.SMTP_TLS_KEY, certPath: process.env.SMTP_TLS_CERT } : null,
-		});
-	}
+		})
+		: null;
 	const stopScheduler = startScheduler(env);
 
-	const shutdown = createShutdownHandler({ server, runtime, stopScheduler });
+	const shutdown = createShutdownHandler({ server, runtime, stopScheduler, stopAccepting: [() => smtpServer?.close(() => {})] });
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 	process.on("SIGINT", () => shutdown("SIGINT"));
 }
