@@ -1,10 +1,9 @@
 /**
  * The Queue producer API with an in-process consumer. Delivery order and the
  * retry policy match wrangler.jsonc (three retries, ten seconds apart on
- * failure). Jobs live in memory and are not re-queued after a restart: inbound
- * mail is already on disk before it is enqueued, but a message whose job is
- * lost stays unprocessed in the blob store, and the raw-mail sweeper removes
- * unreferenced inbound files after 24 hours.
+ * failure). Jobs live in memory and are not persisted: a shutdown waits for the
+ * ones that are running or due with `drain`, and what a crash or a timeout
+ * leaves behind is only the raw inbound file already on disk.
  */
 export type QueueConsumer = (body: unknown) => Promise<void>;
 
@@ -18,7 +17,9 @@ function redactSecrets(body: unknown): unknown {
 export class InProcessQueue {
 	private consumer: QueueConsumer | null = null;
 	private readonly maxRetries: number;
-	private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+	/** Pending timers; the value says whether the job is due right away (no delay) or waits for a retry or a scheduled time. */
+	private readonly timers = new Map<ReturnType<typeof setTimeout>, boolean>();
+	private inFlight = 0;
 
 	constructor(readonly name: string, options?: { maxRetries?: number }) {
 		this.maxRetries = options?.maxRetries ?? 3;
@@ -45,7 +46,7 @@ export class InProcessQueue {
 			this.timers.delete(timer);
 			void this.deliver(pending);
 		}, delayMs);
-		this.timers.add(timer);
+		this.timers.set(timer, delayMs === 0);
 	}
 
 	private async deliver(pending: Pending) {
@@ -53,17 +54,37 @@ export class InProcessQueue {
 			this.schedule(pending, 1000);
 			return;
 		}
+		this.inFlight += 1;
 		try {
 			await this.consumer(pending.body);
 		} catch (error) {
 			console.error(`Queue ${this.name}: job failed`, error);
 			if (pending.attempts < this.maxRetries) this.schedule({ body: pending.body, attempts: pending.attempts + 1 }, 10_000);
 			else console.error(`Queue ${this.name}: giving up after ${this.maxRetries} retries`, redactSecrets(pending.body));
+		} finally {
+			this.inFlight -= 1;
 		}
 	}
 
+	/**
+	 * Waits until no job is running and none is due right away, or until `timeoutMs` passes. Jobs that wait
+	 * for a retry or a scheduled time (undo-send, webhook backoff) are not waited for; `stop` drops them.
+	 */
+	async drain(timeoutMs: number): Promise<{ drained: boolean; running: number; due: number; waiting: number }> {
+		const deadline = Date.now() + Math.max(0, timeoutMs);
+		const state = () => {
+			const due = [...this.timers.values()].filter(Boolean).length;
+			return { running: this.inFlight, due, waiting: this.timers.size - due };
+		};
+		while ((this.inFlight > 0 || state().due > 0) && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, Math.min(25, Math.max(1, deadline - Date.now()))));
+		}
+		const { running, due, waiting } = state();
+		return { drained: running === 0 && due === 0, running, due, waiting };
+	}
+
 	stop() {
-		for (const timer of this.timers) clearTimeout(timer);
+		for (const timer of this.timers.keys()) clearTimeout(timer);
 		this.timers.clear();
 	}
 }
