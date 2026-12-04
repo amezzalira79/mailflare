@@ -13,6 +13,7 @@ after(() => rmSync(directory, { recursive: true, force: true }));
 const mocks = {
 	"next/server": "export const NextResponse={json:(data,init)=>Response.json(data,init)};",
 	"@/lib/cloudflare": "export function getEnv(){return {INBOUND_WEBHOOK_SECRET:'secret',BUCKET:{head:async()=>null,put:async()=>{}}}}",
+	"@/lib/email/inactive-domain": "export async function findInactiveRecipientDomain(){return null} export const INACTIVE_DOMAIN_MESSAGE='inactive'",
 	"@/lib/email/intake": "export async function intakeIncomingMail(env,input){globalThis.__intakeInput=input;return {action:'store'}}",
 	"@/db": "export function getDb(){return {select:()=>({from:()=>({where:()=>({limit:async()=>[{id:'d1'}]})})})}}",
 };
@@ -37,7 +38,7 @@ await build({
 	plugins: [{
 		name: "mocks",
 		setup(builder) {
-			builder.onResolve({ filter: /^(next\/server|@\/lib\/cloudflare|@\/lib\/email\/intake|@\/db)$/ }, (args) => ({ path: args.path, namespace: "mock" }));
+			builder.onResolve({ filter: /^(next\/server|@\/lib\/cloudflare|@\/lib\/email\/intake|@\/lib\/email\/inactive-domain|@\/db)$/ }, (args) => ({ path: args.path, namespace: "mock" }));
 			builder.onLoad({ filter: /.*/, namespace: "mock" }, (args) => ({ contents: mocks[args.path], loader: "js" }));
 		},
 	}],

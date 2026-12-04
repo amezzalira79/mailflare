@@ -18,7 +18,7 @@ const mocks = {
 		return { action: "forward", forwardedTo: "other@one.test" };
 	}`,
 	"@/lib/email/inbound-attachments": "export async function inboundAttachmentLimitReasonFromRaw() { return null; }",
-	"@/db": `export function getDb() { const q = { select: () => q, from: () => q, where: () => q, limit: async () => [{ id: "d" }] }; return q; }`,
+	"@/db": `export function getDb() { const q = { select: () => q, from: () => q, where: () => q, limit: async () => [{ id: "d", status: "active" }] }; return q; }`,
 	"@/db/schema": `export const domains = { id: "id", hostname: "hostname" };`,
 	"./smtp-auth": "export async function verifySmtpAuthentication() { return undefined; }",
 	"@/lib/email/routing": "export async function resolveInboundAddress() { return null; } export async function recordRuleMatch() {}",

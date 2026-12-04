@@ -3,6 +3,7 @@ import { SMTPServer } from "smtp-server";
 import type { SMTPServerSession } from "smtp-server";
 import { intakeIncomingMail } from "@/lib/email/intake";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
+import { findInactiveRecipientDomain, INACTIVE_DOMAIN_MESSAGE } from "@/lib/email/inactive-domain";
 import { recordRuleMatch, resolveInboundAddress } from "@/lib/email/routing";
 import { isPublicIpv4 } from "@/lib/spam/domain-utils";
 import { getDb } from "@/db";
@@ -64,7 +65,7 @@ export function startSmtpListener(
 			}
 			const from = session.envelope.mailFrom ? session.envelope.mailFrom.address : "";
 			recipientRejectReason(env, from, address.address).then(
-				(reason) => callback(reason ? Object.assign(new Error(reason), { responseCode: 550 }) : undefined),
+				(refusal) => callback(refusal ? Object.assign(new Error(refusal.reason), { responseCode: refusal.code }) : undefined),
 				(error) => {
 					console.error("SMTP recipient lookup failed", error);
 					callback(Object.assign(new Error("Temporary failure, try again later"), { responseCode: 451 }));
@@ -154,20 +155,23 @@ export function startSmtpListener(
 }
 
 /**
- * Why a recipient is refused at RCPT TO, or null to accept it. Unknown domains are refused so
+ * Why a recipient is refused at RCPT TO (with the reply code), or null to accept it. Unknown domains are refused so
  * nothing is buffered for mail we would drop anyway. Reject rules only look at the envelope, so
  * they are applied here too: DATA has one reply for every recipient, and a 550 there would tell
  * the sender that recipients we already stored never got the message.
  */
-async function recipientRejectReason(env: CloudflareEnv, from: string, to: string): Promise<string | null> {
+async function recipientRejectReason(env: CloudflareEnv, from: string, to: string): Promise<{ code: number; reason: string } | null> {
 	const db = getDb(env);
 	const hostname = to.slice(to.lastIndexOf("@") + 1).toLowerCase();
 	const [domain] = await db.select({ id: domains.id }).from(domains).where(eq(domains.hostname, hostname)).limit(1);
-	if (!domain) return "Relay access denied";
+	if (!domain) return { code: 550, reason: "Relay access denied" };
+	// A known but inactive domain (DNS skipped, setup unfinished) has no routing, so the mail would be dropped
+	// after a 250. 451 makes the sender queue it and retry; a 550 would bounce mail a later activation could take.
+	if (await findInactiveRecipientDomain(db, to)) return { code: 451, reason: INACTIVE_DOMAIN_MESSAGE };
 	const decision = await resolveInboundAddress(db, to, from);
 	if (decision?.action !== "reject") return null;
 	if (decision.ruleId) await recordRuleMatch(db, decision.ruleId).catch(() => undefined);
-	return decision.rejectReason ?? "Message rejected by routing rule";
+	return { code: 550, reason: decision.rejectReason ?? "Message rejected by routing rule" };
 }
 
 /** The message without the sender's own `X-SES-*` receipt headers. */

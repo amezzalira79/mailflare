@@ -78,3 +78,33 @@ test("a recipient blocked by a reject rule is refused at RCPT TO and the others 
 	await assert.rejects(transport.sendMail({ from: "a@ext.test", to: "blocked@one.test", subject: "hi", text: "body" }), /No mail for this address/);
 	assert.deepEqual(queued, ["me@one.test"]);
 });
+
+test("a recipient on a domain that is not active gets a temporary 451 at RCPT TO, an active one keeps working", async (t) => {
+	t.mock.method(console, "log", () => {});
+	const database = new SqliteDatabase(":memory:");
+	t.after(() => database.db.close());
+	await applyMigrations(database, join(root, "drizzle/migrations"));
+	database.db.exec(`
+		INSERT INTO users (id, email, password_hash, name, role, is_primary_admin, created_at) VALUES ('admin', 'owner@one.test', 'hash', 'Owner', 'admin', 1, 1);
+		INSERT INTO domains (id, user_id, hostname, zone_id, status, created_at) VALUES ('one', 'admin', 'one.test', 'z', 'active', 1);
+		INSERT INTO domains (id, user_id, hostname, zone_id, status, dns_skipped, created_at) VALUES ('two', 'admin', 'two.test', 'manual', 'pending', 1, 1);
+		INSERT INTO mailboxes (id, user_id, domain_id, local_part, created_at) VALUES ('me', 'admin', 'one', 'me', 1), ('late', 'admin', 'two', 'me', 1);
+	`);
+	const queued = [];
+	const env = { DB: database, BUCKET: { put: async () => {} }, INBOUND_QUEUE: { send: async (payload) => { queued.push(payload.to); } } };
+	const server = startSmtpListener(env, { sendRaw: async () => true }, { port: 0, host: "127.0.0.1", maxSize: 1e6, hostname: "mx.test", tls: null });
+	t.after(() => server.close());
+	if (!server.server.listening) await once(server.server, "listening");
+	const transport = nodemailer.createTransport({ host: "127.0.0.1", port: server.server.address().port, secure: false, ignoreTLS: true });
+
+	const info = await transport.sendMail({ from: "a@ext.test", to: ["me@one.test", "me@two.test"], subject: "hi", text: "body" });
+	assert.deepEqual(info.accepted, ["me@one.test"]);
+	assert.deepEqual(info.rejected, ["me@two.test"]);
+	assert.match(info.rejectedErrors[0].response, /^451 /);
+	assert.deepEqual(queued, ["me@one.test"]);
+
+	// Once the domain is activated the same mail is taken.
+	database.db.exec("UPDATE domains SET status = 'active' WHERE id = 'two'");
+	await transport.sendMail({ from: "a@ext.test", to: "me@two.test", subject: "again", text: "body" });
+	assert.deepEqual(queued, ["me@one.test", "me@two.test"]);
+});

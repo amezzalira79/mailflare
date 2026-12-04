@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { getEnv } from "@/lib/cloudflare";
+import { getDb } from "@/db";
+import { findInactiveRecipientDomain, INACTIVE_DOMAIN_MESSAGE } from "@/lib/email/inactive-domain";
 import { intakeIncomingMail } from "@/lib/email/intake";
 import { verifyInboundSignature, verifyInboundSignatureV2 } from "@/lib/email/intake-signature";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
@@ -52,6 +54,11 @@ export async function POST(request: Request) {
 	if (!valid) return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
 	// Only a signed request may consume the stored message.
 	if (uploadKey) await env.BUCKET.delete(uploadKey);
+	// A domain that exists but is not active has no routing. Answering 200 would make the relay report the mail
+	// as delivered while the queue drops it. Any non-2xx other than 413 makes the relay Worker throw, which
+	// Cloudflare turns into a temporary SMTP failure: the sender keeps the message and retries (a reject
+	// decision would bounce it for good). Do not treat dnsSkipped as active here; activating the domain is what lets mail in.
+	if (await findInactiveRecipientDomain(getDb(env), to)) return NextResponse.json({ error: INACTIVE_DOMAIN_MESSAGE }, { status: 503, headers: { "Retry-After": "300" } });
 	if (timestamp) {
 		const seenKey = `relay-seen/${signature}`;
 		if (await env.BUCKET.head(seenKey)) return NextResponse.json({ error: "Replayed request" }, { status: 409 });
