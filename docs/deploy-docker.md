@@ -146,7 +146,9 @@ Migrations run at startup. If one fails, the container exits; see the logs. To r
 | --- | --- |
 | Backups | Daily at 02:00 UTC and from the Backups page, into `/data/blobs/backups`. Back up the whole volume for a full copy. |
 | Logs | `docker compose logs -f mailflare` |
-| Queues | **Jobs live in memory and are lost on restart.** Unsent scheduled and undo-send mail is not sent. Incoming mail whose job is lost stays unparsed, and its raw file is deleted after 24 hours by the nightly cleanup. |
+| Restarts | Incoming mail is kept on disk before the relay or SMTP sender gets its acknowledgement. On every start the server parses again each raw file in `inbound/` that no stored message refers to, four at a time, and the log lines start with `[inbound-recovery]`. It is safe to restart twice: nothing is duplicated. A file that fails is retried on the next starts and deleted after three failed attempts (the log says which). The nightly cleanup does not delete unparsed mail until a start has tried it. |
+| Shutdown | On `SIGTERM` or `SIGINT` (`docker stop`, a Coolify redeploy) the server stops taking new requests and SMTP connections, waits for requests being served and for queued jobs, up to `SHUTDOWN_TIMEOUT_SECONDS`, then exits. A second signal exits at once. Docker kills the container after 10 seconds unless you raise `stop_grace_period`, so set it a few seconds above the timeout if you raise that. |
+| Queues | **Jobs live in memory.** A kill or a crash (power loss, out of memory) loses what was queued, but incoming mail is recovered from disk as above. Still lost on every restart: scheduled and undo-send mail, webhook retries waiting for their backoff, and the spam verdicts and sender IP that came with a recovered message (it is scored without them). |
 
 ## Configuration reference
 
@@ -175,6 +177,7 @@ Migrations run at startup. If one fails, the container exits; see the logs. To r
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `SHUTDOWN_TIMEOUT_SECONDS` | `8` | Whole seconds (0 to 300) a shutdown waits for running work before it exits. Keep it below Docker's `stop_grace_period` (default 10 s) |
 | `SMTP_INBOUND_PORT` | `25` | Listener port; `0` disables |
 | `MAIL_HOSTNAME` | `mail.<domain>` | MX host and SMTP banner |
 | `SMTP_MAX_SIZE` | 36 MiB | Largest raw incoming message (room for about 25 MB of attachments); larger mail is rejected |
